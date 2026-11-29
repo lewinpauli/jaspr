@@ -13,6 +13,10 @@ import 'package:test/test.dart';
 import 'fake_socket.dart';
 
 class FakeIO {
+  /// The width of the terminal that stdout is connected to.
+  /// Stdout is no terminal while this is `null`.
+  int? terminalColumns;
+
   FakeIO({void Function(String context, FileSystemOp operation)? fileSystemOpHandler})
     : fs = MemoryFileSystem(opHandle: fileSystemOpHandler ?? (_, _) {}),
       process = MockProcessRunner(),
@@ -82,7 +86,7 @@ class FakeIO {
         return socket;
       },
       stdin: () => stdin,
-      stdout: () => FakeStdout(stdout.sink),
+      stdout: () => FakeStdout(stdout.sink, terminalColumns),
       stderr: () => FakeStdout(stderr.sink),
       // ignore: sdk_version_since
       exit: (e) {
@@ -157,12 +161,15 @@ class FakeProcess extends Mock implements io.Process {
 class MockProcessRunner extends Mock implements ProcessRunner {}
 
 class FakeStdout implements io.Stdout {
-  FakeStdout(this.sink);
+  FakeStdout(this.sink, [this._terminalColumns]);
 
   final IOSink sink;
 
+  /// The width of the terminal, or `null` if stdout isn't one.
+  final int? _terminalColumns;
+
   @override
-  bool get hasTerminal => false;
+  bool get hasTerminal => _terminalColumns != null;
 
   @override
   io.IOSink get nonBlocking => sink;
@@ -171,7 +178,7 @@ class FakeStdout implements io.Stdout {
   bool get supportsAnsiEscapes => false;
 
   @override
-  int get terminalColumns => throw io.StdoutException('terminalColumns not supported');
+  int get terminalColumns => _terminalColumns ?? (throw io.StdoutException('terminalColumns not supported'));
 
   @override
   int get terminalLines => throw io.StdoutException('terminalLines not supported');

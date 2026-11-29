@@ -11,6 +11,7 @@ import 'package:shelf_static/shelf_static.dart';
 
 import '../commands/base_command.dart';
 import '../dev/dev_workflow.dart';
+import '../dev/page_status.dart';
 import '../logging.dart';
 
 mixin ProxyHelper on BaseCommand {
@@ -19,6 +20,7 @@ mixin ProxyHelper on BaseCommand {
     DevWorkflow? devWorkflow,
     int? flutterPort,
     bool redirectNotFound = false,
+    bool statusIndicator = false,
     void Function(Object?)? onMessage,
   }) async {
     final client = devWorkflow?.client ?? http.Client();
@@ -27,11 +29,21 @@ mixin ProxyHelper on BaseCommand {
     final generatedHandler = noCachingHandler(createStaticHandler('.dart_tool/jaspr/generated'));
     final allowedFlutterPaths = RegExp(r'^assets|^canvaskit|^packages|.js$|.wasm$');
     final webdevHandler = devWorkflow?.handler ?? (req) => Response.notFound(null);
+    final statusHandler = statusIndicator && devWorkflow != null ? pageStatusHandler(devWorkflow) : null;
+    // The port the proxy is bound to, which differs from [port] if that is 0.
+    var boundPort = port;
 
     Future<Response> handleRequest(Request req, {Stream<List<int>>? body, int retries = 0}) async {
       // Each proxyHandler will read the body, so we have to duplicate the stream beforehand,
       // or else this will throw.
       body ??= req.read().asBroadcastStream();
+
+      final addStatusScript = statusHandler != null && req.url.path.endsWith('.dart.js');
+      if (addStatusScript) {
+        // The script contains the port of this proxy, which can differ between
+        // runs, so the browser must not reuse a cached response.
+        req = req.change(headers: {'if-none-match': null, 'if-modified-since': null});
+      }
 
       if (flutterHandler != null && req.url.path == 'flutter_bootstrap.js') {
         return await flutterHandler(req.change(body: body));
@@ -42,13 +54,19 @@ mixin ProxyHelper on BaseCommand {
 
         // Temporary fix for Safari until build_web_compilers is fixed.
         if (res.statusCode == 200 && req.url.path.endsWith('.dart.js')) {
-          final body = await res.readAsString();
-          return res.change(
-            body: body.replaceFirst(
-              '// Safari.\n    return lines[0].match(/(.+):\\d+:\\d+\$/)[1];',
-              '// Safari.\n    return lines[0].match(/[@](.+):\\d+:\\d+\$/)[1];',
-            ),
+          final body = (await res.readAsString()).replaceFirst(
+            '// Safari.\n    return lines[0].match(/(.+):\\d+:\\d+\$/)[1];',
+            '// Safari.\n    return lines[0].match(/[@](.+):\\d+:\\d+\$/)[1];',
           );
+          if (addStatusScript) {
+            // The proxy is what the browser has to connect to for the status,
+            // also when the page itself comes from the server app.
+            return res.change(
+              body: '${pageStatusScript(boundPort)}$body',
+              headers: {'etag': null, 'last-modified': null, 'cache-control': 'no-store'},
+            );
+          }
+          return res.change(body: body);
         }
 
         // Second try to load the resource from the flutter process.
@@ -110,6 +128,9 @@ mixin ProxyHelper on BaseCommand {
         onMessage?.call(jsonDecode(await req.readAsString()));
         return Response.ok(null);
       }
+      if (statusHandler != null && req.url.path == pageStatusPath) {
+        return await statusHandler(req);
+      }
 
       return await handleRequest(req);
     });
@@ -133,6 +154,7 @@ mixin ProxyHelper on BaseCommand {
       },
     );
     final server = await completer.future;
+    boundPort = server.port;
 
     guardResource(() async {
       await server.close(force: true);

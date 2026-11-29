@@ -6,6 +6,7 @@ import 'package:build_daemon/data/build_status.dart';
 import 'package:dwds/data/connect_request.dart';
 import 'package:dwds/dwds.dart';
 import 'package:jaspr_cli/src/command_runner.dart';
+import 'package:jaspr_cli/src/commands/dev_command.dart';
 import 'package:jaspr_cli/src/commands/serve_command.dart';
 import 'package:jaspr_cli/src/dev/dev_workflow.dart';
 import 'package:jaspr_cli/src/dev/server_runner.dart';
@@ -425,6 +426,324 @@ void main() {
       });
     });
   }
+
+  test(
+    'connects the browser tabs to DWDS with web sockets, so that a closed tab no longer counts as a client',
+    () async {
+      await _withWorkflow('reload', (fixture) async {
+        // With server-sent events, DWDS keeps a tab that is gone for 3000 days
+        // and sends it every hot reload, which then times out for all tabs.
+        expect(fixture.workflow.debugSettings.useSseForInjectedClient, isFalse);
+      });
+    },
+  );
+
+  for (final (state, Future<vm.VM> Function() getVM, reloadError) in [
+    ('has no isolate left', () async => vm.VM(isolates: <vm.IsolateRef>[]), null),
+    (
+      'has no clients left',
+      () async => vm.VM(
+        isolates: [vm.IsolateRef(id: 'isolates/1', name: 'main')],
+      ),
+      vm.RPCError('reloadSources', 109, 'Hot reload failed: No clients available.'),
+    ),
+  ]) {
+    test('does not warn about an update while no browser tab is open and DWDS $state', () async {
+      await _withWorkflow(null, (fixture) async {
+        final browser = await fixture.connectBrowser('browser');
+        // The tab was closed, but DWDS keeps the debug connection.
+        when(() => browser.service.getVM()).thenAnswer((_) => getVM());
+        if (reloadError != null) {
+          when(() => browser.service.reloadSources(any())).thenThrow(reloadError);
+        }
+
+        await fixture.workflow.reloadClients();
+        fixture.sendBuild(BuildStatus.started);
+        await expectLater(
+          fixture.io.stdout.queue,
+          emitsWithTimeout(
+            emitsInOrder([
+              emitsThrough(
+                allOf(contains('Skipped the update, no browser tab is connected.'), isNot(contains('WARNING'))),
+              ),
+              // Nothing else was logged about the update.
+              contains('Rebuilding web assets'),
+            ]),
+          ),
+        );
+        expect(fixture.workflow.clients.getConnection('browser')!.appliedBuild, 0);
+      });
+    });
+  }
+
+  test('still warns about other errors of a hot reload', () async {
+    await _withWorkflow(null, (fixture) async {
+      final browser = await fixture.connectBrowser('browser');
+      when(() => browser.service.reloadSources(any())).thenThrow(vm.RPCError('reloadSources', 100, 'Something else.'));
+
+      await fixture.workflow.reloadClients();
+      await expectLater(
+        fixture.io.stdout.queue,
+        emitsWithTimeout(emitsThrough(allOf(contains('Hot reload failed for client browser'), contains('WARNING')))),
+      );
+    });
+  });
+
+  group('page status', () {
+    test('follows the builds and what a browser has applied', () async {
+      await _withWorkflow('reload', (fixture) async {
+        final status = fixture.workflow.status;
+        final browser = await fixture.connectBrowser('browser');
+        final connection = fixture.workflow.clients.getConnection('browser')!;
+        expect(status.build, 0);
+        expect(status.autoUpdate, isTrue);
+        expect(connection.appliedBuild, 0);
+
+        fixture.sendBuild(BuildStatus.started);
+        await pumpEventQueue();
+        expect(status.isBuilding, isTrue);
+        expect(status.build, 0);
+
+        await fixture.update(_reloadCalls.last);
+        expect(browser.calls, _reloadCalls);
+        expect(status.isBuilding, isFalse);
+        expect(status.isUpdating, isFalse);
+        expect(status.build, 1);
+        expect(connection.appliedBuild, 1);
+
+        // A failed build leaves the browsers on the build before it.
+        fixture.sendBuild(BuildStatus.started);
+        fixture.sendBuild(BuildStatus.failed);
+        await pumpEventQueue();
+        expect(status.hasFailed, isTrue);
+        expect(status.build, 1);
+        expect(connection.appliedBuild, 1);
+
+        await fixture.update(_reloadCalls.last);
+        expect(status.hasFailed, isFalse);
+        expect(status.build, 2);
+        expect(connection.appliedBuild, 2);
+      });
+    });
+
+    test('is updating while a build is applied to the browsers', () async {
+      await _withWorkflow('reload', (fixture) async {
+        final status = fixture.workflow.status;
+        await fixture.connectBrowser('browser');
+        final connection = fixture.workflow.clients.getConnection('browser')!;
+
+        final states = <Map<String, Object?>>[];
+        final changes = status.changes.listen((_) => states.add(status.toJson(connection)));
+        await fixture.update(_reloadCalls.last);
+        await changes.cancel();
+
+        expect(
+          states,
+          containsAllInOrder([
+            // The build is done, but the browser doesn't have it yet.
+            allOf(containsPair('build', 1), containsPair('updating', true), containsPair('applied', 0)),
+            allOf(containsPair('build', 1), containsPair('updating', false), containsPair('applied', 1)),
+          ]),
+        );
+      });
+    });
+
+    test('keeps a browser behind without --auto until the build is applied', () async {
+      await _withWorkflow(null, (fixture) async {
+        final status = fixture.workflow.status;
+        final browser = await fixture.connectBrowser('browser');
+        final connection = fixture.workflow.clients.getConnection('browser')!;
+        expect(status.autoUpdate, isFalse);
+
+        fixture.sendBuild(BuildStatus.succeeded);
+        await pumpEventQueue();
+        expect(browser.calls, isEmpty);
+        expect(status.build, 1);
+        expect(connection.appliedBuild, 0);
+
+        await fixture.update(_reloadCalls.last, shortcut: 'r');
+        expect(connection.appliedBuild, 1);
+      });
+    });
+
+    test('keeps a browser that stops responding behind until it has caught up', () async {
+      await _withWorkflow(null, (fixture) async {
+        final status = fixture.workflow.status;
+        fixture.workflow.clients.callTimeout = const Duration(milliseconds: 100);
+        final hanging = await fixture.connectBrowser('hanging');
+        await fixture.connectBrowser('healthy');
+        final hangingConnection = fixture.workflow.clients.getConnection('hanging')!;
+        final healthyConnection = fixture.workflow.clients.getConnection('healthy')!;
+
+        // A page of each browser shows the status.
+        final hangingTab = status.addTab('hanging')..title = 'Hanging';
+        final healthyTab = status.addTab('healthy');
+
+        final respond = Completer<void>();
+        hanging.beforeRpc = (method) async {
+          if (method == 'reloadSources') await respond.future;
+        };
+
+        fixture.sendBuild(BuildStatus.succeeded);
+        await pumpEventQueue();
+        await fixture.workflow.reloadClients().timeout(const Duration(seconds: 5));
+        expect(status.toJson(hangingConnection, hangingTab)['waitingFor'], [
+          {'title': 'Hanging', 'path': '', 'hidden': false, 'self': true},
+        ]);
+        expect(status.toJson(healthyConnection, healthyTab), isNot(contains('waitingFor')));
+        expect(healthyConnection.appliedBuild, 1);
+        expect(healthyConnection.isUnresponsive, isFalse);
+        expect(hangingConnection.appliedBuild, 0);
+        expect(hangingConnection.isUnresponsive, isTrue);
+        expect(
+          status.toJson(hangingConnection),
+          allOf(containsPair('build', 1), containsPair('applied', 0), containsPair('unresponsive', true)),
+        );
+
+        // The pages are told once the browser has caught up.
+        final caughtUp = status.changes.firstWhere((_) => hangingConnection.appliedBuild == 1);
+        hanging.beforeRpc = null;
+        respond.complete();
+        await caughtUp.timeout(const Duration(seconds: 5));
+        await pumpEventQueue();
+        expect(hangingConnection.isUnresponsive, isFalse);
+        expect(hangingConnection.isCatchingUp, isFalse);
+        expect(status.toJson(hangingConnection, hangingTab), isNot(contains('waitingFor')));
+        expect(
+          status.toJson(hangingConnection),
+          allOf(containsPair('applied', 1), containsPair('unresponsive', false), containsPair('updating', false)),
+        );
+      });
+    });
+
+    test('does not count an update that failed for a browser as applied', () async {
+      await _withWorkflow(null, (fixture) async {
+        final browser = await fixture.connectBrowser('browser');
+        final connection = fixture.workflow.clients.getConnection('browser')!;
+        when(() => browser.service.reloadSources('isolates/1')).thenAnswer((_) async {
+          return vm.ReloadReport(success: false);
+        });
+
+        fixture.sendBuild(BuildStatus.succeeded);
+        await pumpEventQueue();
+        await fixture.workflow.reloadClients();
+        expect(fixture.workflow.status.build, 1);
+        expect(connection.appliedBuild, 0, reason: 'The page still shows the build before.');
+      });
+    });
+
+    for (final shown in [true, false]) {
+      test('is served to the pages and ${shown ? 'shown with' : 'hidden without'} --status', () async {
+        await _withWorkflow(null, args: [if (shown) '--status'], (fixture) async {
+          expect(fixture.workflow.status.isVisible, shown);
+
+          // Also served while hidden, so that it can be shown without loading the pages again.
+          final socket = FakeSocket(InternetAddress.loopbackIPv4, 0);
+          final response = socket.reverse.map(latin1.decode).first;
+          fixture.proxySocket.addSocket(socket);
+          socket.send(
+            'GET /\$jasprStatus HTTP/1.1\r\n'
+            'Host: localhost:8080\r\n'
+            'Connection: Upgrade\r\n'
+            'Upgrade: websocket\r\n'
+            'Sec-WebSocket-Version: 13\r\n'
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+            '\r\n',
+          );
+          expect(
+            await response.timeout(const Duration(seconds: 5)),
+            startsWith('HTTP/1.1 101 Switching Protocols'),
+          );
+        });
+      });
+    }
+
+    for (final (columns, keys) in [
+      (140, allOf(contains('[s]: Status'), contains('[q]: Quit'))),
+      // Only the keys fit.
+      (40, allOf(contains('[s]'), contains('[q]'), isNot(contains('Status')))),
+    ]) {
+      test('lists its key in the footer of a terminal with $columns columns', () async {
+        await _withWorkflow(null, (fixture) async {
+          fixture.io.terminalColumns = columns;
+          addTearDown(() => fixture.io.terminalColumns = null);
+
+          fixture.command.updateFooter(DevStatus.ready);
+          await expectLater(fixture.io.stdout.queue, emitsWithTimeout(emitsThrough(keys)));
+        });
+      });
+    }
+
+    test('knows which build a browser shows before its debug connection is ready', () async {
+      await _withWorkflow(null, (fixture) async {
+        fixture.sendBuild(BuildStatus.succeeded);
+        await pumpEventQueue();
+
+        // A page can ask for its status as soon as DWDS has announced the app.
+        final browser = _Browser('early');
+        addTearDown(browser.completedRpcs.close);
+        final debug = Completer<DebugConnection>();
+        when(() => fixture.dwds.debugConnection(browser.app)).thenAnswer((_) => debug.future);
+        fixture.apps.add(browser.app);
+        await pumpEventQueue();
+
+        final connection = fixture.workflow.clients.getConnection('early')!;
+        expect(connection.vmService, isNull);
+        expect(connection.appliedBuild, 1);
+        expect(fixture.workflow.status.toJson(connection), containsPair('applied', 1));
+
+        debug.completeError(StateError('The tab was closed.'));
+        await browser.started.future;
+      });
+    });
+
+    test('is shown and hidden with the key s', () async {
+      await _withWorkflow(null, (fixture) async {
+        final status = fixture.workflow.status;
+        var changes = 0;
+        final sub = status.changes.listen((_) => changes++);
+        expect(status.isVisible, isFalse);
+
+        fixture.io.stdin.addBytes(utf8.encode('s'));
+        await expectLater(
+          fixture.io.stdout.queue,
+          emitsWithTimeout(emitsThrough(contains('Showing the status on the page.'))),
+        );
+        expect(status.isVisible, isTrue);
+        expect(changes, 1);
+
+        fixture.io.stdin.addBytes(utf8.encode('s'));
+        await expectLater(
+          fixture.io.stdout.queue,
+          emitsWithTimeout(emitsThrough(contains('Hiding the status on the page.'))),
+        );
+        expect(status.isVisible, isFalse);
+        await sub.cancel();
+      });
+    });
+
+    test('tells the pages when a browser connects or disconnects', () async {
+      await _withWorkflow('reload', (fixture) async {
+        final status = fixture.workflow.status;
+        await fixture.connectBrowser('first');
+        await fixture.update(_reloadCalls.last);
+
+        var changes = 0;
+        final sub = status.changes.listen((_) => changes++);
+
+        // A browser that connects loads the current build.
+        final second = await fixture.connectBrowser('second');
+        expect(changes, greaterThan(0));
+        expect(fixture.workflow.clients.getConnection('second')!.appliedBuild, 1);
+
+        changes = 0;
+        await second.disconnect();
+        expect(fixture.workflow.clients.getConnection('second'), isNull);
+        expect(changes, greaterThan(0));
+        await sub.cancel();
+      });
+    });
+  });
 }
 
 /// Runs [test] against a `jaspr serve` workflow started with the
@@ -433,13 +752,14 @@ Future<void> _withWorkflow(
   String? auto,
   Future<void> Function(_WorkflowFixture) test, {
   JasprMode mode = JasprMode.client,
+  List<String> args = const [],
 }) async {
   final io = FakeIO();
   addTearDown(io.tearDown);
   await io.runZoned(() async {
     final fixture = _WorkflowFixture(io);
     try {
-      await fixture.start(auto, mode);
+      await fixture.start(auto, mode, args);
       await test(fixture);
     } finally {
       await fixture.stop();
@@ -458,6 +778,9 @@ class _WorkflowFixture {
   final browsers = <_Browser>[];
   late final FakeBuildDaemon buildDaemon;
   late final ServeCommand command;
+
+  /// The socket the proxy of `jaspr serve` accepts its connections on.
+  late final FakeServerSocket proxySocket;
   late final Future<void> serve;
   Object? serveError;
   bool serveFinished = false;
@@ -467,7 +790,7 @@ class _WorkflowFixture {
   /// Starts `jaspr serve` and waits until it's serving and listening for apps.
   ///
   /// Modes other than client skip starting the server process.
-  Future<void> start(String? auto, JasprMode mode) async {
+  Future<void> start(String? auto, JasprMode mode, [List<String> args = const []]) async {
     io.stdin.hasTerminalOverride = true;
     io.setupFakeProject('myapp', mode: mode.name);
     io.stubDartSDK();
@@ -475,7 +798,13 @@ class _WorkflowFixture {
     final runner = JasprCommandRunner(false, false);
     command = runner.commands['serve']! as ServeCommand;
     serve = runner
-        .run(['serve', '--verbose', if (auto != null) '--auto=$auto', if (mode != JasprMode.client) '--skip-server'])
+        .run([
+          'serve',
+          '--verbose',
+          if (auto != null) '--auto=$auto',
+          if (mode != JasprMode.client) '--skip-server',
+          ...args,
+        ])
         .then<void>(
           (_) => serveFinished = true,
           onError: (Object error, StackTrace stack) {
@@ -486,7 +815,7 @@ class _WorkflowFixture {
 
     await expectLater(io.stdout.queue, emitsWithTimeout(emitsThrough('[BUILDER] Starting initial build...')));
     await io.runInitialBuild(buildDaemon);
-    await expectLater(io.serverSockets.next, completion(isA<FakeServerSocket>()));
+    proxySocket = await io.serverSockets.next;
     await expectLater(
       io.stdout.queue,
       emitsWithTimeout(
@@ -570,6 +899,20 @@ class _WorkflowFixture {
       );
     }
     await pumpEventQueue();
+  }
+
+  /// Reports a build of the web target with [status] from the build daemon.
+  void sendBuild(BuildStatus status) {
+    buildDaemon.sendMessage(
+      BuildResults((b) {
+        b.results.add(
+          DefaultBuildResult((b) {
+            b.target = 'web';
+            b.status = status;
+          }),
+        );
+      }),
+    );
   }
 
   /// Stops the serve command and closes all fake connections.

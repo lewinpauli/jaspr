@@ -85,6 +85,7 @@ class ClientManager {
 
   void _removeConnection(String appId) {
     _clientConnections.remove(appId);
+    workflow.status.notify();
   }
 
   bool _isStopped = false;
@@ -98,6 +99,7 @@ class ClientManager {
       connection.dispose();
     }
     _clientConnections.clear();
+    workflow.status.notify();
   }
 }
 
@@ -117,7 +119,7 @@ enum ClientUpdate {
 }
 
 class ClientConnection {
-  ClientConnection(this.appConnection, this.dwds, this.manager);
+  ClientConnection(this.appConnection, this.dwds, this.manager) : appliedBuild = manager.workflow.status.build;
 
   final AppConnection appConnection;
   final Dwds dwds;
@@ -136,13 +138,27 @@ class ClientConnection {
 
   late final _callGuard = ClientCallGuard(
     timeout: manager.callTimeout,
-    onUnresponsive: () => manager.workflow.logger.write(
-      'Client ${appConnection.request.appId} did not respond, skipping it until it responds again.',
-      tag: .client,
-      level: .warning,
-    ),
+    onUnresponsive: () {
+      manager.workflow.logger.write(
+        'Client ${appConnection.request.appId} did not respond, skipping it until it responds again.',
+        tag: .client,
+        level: .warning,
+      );
+      manager.workflow.status.clientStalled(appConnection.request.appId);
+    },
     onResponsive: () => unawaited(_catchUp()),
   );
+
+  /// The build this client shows, as counted by the page status of the workflow.
+  ///
+  /// A client that connects loads the current build.
+  int appliedBuild;
+
+  /// Whether a call to this client timed out and it is skipped until it responds again.
+  bool get isUnresponsive => _callGuard.isUnresponsive;
+
+  /// Whether this client is applying what it missed while it didn't respond.
+  bool get isCatchingUp => _isCatchingUp;
 
   /// The update this client missed while it didn't respond.
   ClientUpdate? _missedUpdate;
@@ -224,6 +240,8 @@ class ClientConnection {
     });
 
     sendEvent('app.started', {'appId': appId});
+    appliedBuild = manager.workflow.status.build;
+    manager.workflow.status.notify();
 
     appConnection.runMain();
   }
@@ -260,12 +278,17 @@ class ClientConnection {
     final pending = _missedUpdate!;
     _missedUpdate = null;
 
+    final build = manager.workflow.status.build;
     final succeeded = await _apply(pending, _callGuard.run);
     // A refresh that timed out still reloads the page once it gets through,
     // so there is nothing left to catch up on.
     if (_callGuard.isUnresponsive && pending != .refresh) {
       _markMissed(pending);
     }
+    if (succeeded && !_callGuard.isUnresponsive) {
+      appliedBuild = build;
+    }
+    manager.workflow.status.notify();
     return succeeded;
   }
 
@@ -295,13 +318,17 @@ class ClientConnection {
     if (_isCatchingUp) return;
 
     _isCatchingUp = true;
+    manager.workflow.status.clientRecovered(appId);
+    manager.workflow.status.notify();
     ClientUpdate? update;
     try {
       while (!_isDisposed) {
         update = _missedUpdate;
         if (update != null) {
           _missedUpdate = null;
+          final build = manager.workflow.status.build;
           if (!await _apply(update, _unguarded)) break;
+          appliedBuild = build;
           update = null;
           continue;
         }
@@ -326,6 +353,7 @@ class ClientConnection {
         _markMissed(update);
       }
       _isCatchingUp = false;
+      manager.workflow.status.notify();
     }
   }
 
@@ -333,6 +361,26 @@ class ClientConnection {
 
   /// Runs the calls of [update] through [run] and returns whether it succeeded.
   Future<bool> _apply(ClientUpdate update, Future<T?> Function<T>(Future<T?> Function() call) run) async {
+    try {
+      return await _applyCalls(update, run);
+    } on vm.RPCError catch (error) {
+      // DWDS keeps the debug connection after the last tab of this client was
+      // closed. The next tab loads the current build.
+      if (!error.message.contains('No clients available')) rethrow;
+      _logNoTab();
+      return false;
+    }
+  }
+
+  void _logNoTab() {
+    manager.workflow.logger.write(
+      'Skipped the update, no browser tab is connected.',
+      tag: Tag.client,
+      level: Level.verbose,
+    );
+  }
+
+  Future<bool> _applyCalls(ClientUpdate update, Future<T?> Function<T>(Future<T?> Function() call) run) async {
     switch (update) {
       case ClientUpdate.reload:
         if (await run(_performHotReload) != true) {
@@ -376,11 +424,7 @@ class ClientConnection {
 
     final isolateId = (await vmService.getVM()).isolates?.firstOrNull?.id;
     if (isolateId == null) {
-      manager.workflow.logger.write(
-        'Tried to perform hot reload but no isolate was found.',
-        tag: Tag.client,
-        level: Level.warning,
-      );
+      _logNoTab();
       return false;
     }
 
@@ -495,6 +539,7 @@ class ClientConnection {
     _isDisposed = true;
     devToolsUri = null;
 
+    manager.workflow.status.clientRecovered(appConnection.request.appId);
     _stdOutSub?.cancel();
     _resultSub?.cancel();
     _vmServiceSub?.cancel();

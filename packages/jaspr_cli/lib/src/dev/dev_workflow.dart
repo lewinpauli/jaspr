@@ -6,6 +6,7 @@ import 'package:build_daemon/data/build_status.dart' as daemon;
 import 'package:dwds/data/build_result.dart';
 import 'package:dwds/dwds.dart';
 import 'package:http/http.dart' as http;
+import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:shelf/shelf.dart';
 import 'package:shelf_proxy/shelf_proxy.dart';
@@ -18,6 +19,7 @@ import 'client_manager.dart';
 import 'client_runner.dart';
 import 'css_runner.dart';
 import 'flutter_runner.dart';
+import 'page_status.dart';
 import 'reloaded_sources.dart';
 import 'server_runner.dart';
 import 'util.dart';
@@ -36,6 +38,10 @@ class DevWorkflow {
   Dwds _dwds;
   bool _useDwdsWebSocketConnection;
   final ToolConfiguration _toolConfiguration;
+
+  /// How DWDS is set up to talk to the browser.
+  @visibleForTesting
+  DebugSettings get debugSettings => _toolConfiguration.debugSettings;
   final AssetReader _assetReader;
 
   final ExpressionCompilerService? ddcService;
@@ -45,6 +51,9 @@ class DevWorkflow {
 
   late final ClientManager clients;
   late final ChromeRunner chrome;
+
+  /// The state the status indicator shows on the page.
+  late final PageStatus status = PageStatus(autoUpdate: reload != ReloadConfiguration.none);
 
   ServerRunner? server;
   FlutterRunner? flutter;
@@ -123,6 +132,14 @@ class DevWorkflow {
       } else {
         _isBuilding = false;
       }
+      switch (buildResult.status) {
+        case BuildStatus.started:
+          status.buildStarted();
+        case BuildStatus.succeeded:
+          status.buildSucceeded();
+        case BuildStatus.failed:
+          status.buildFailed();
+      }
     });
 
     _buildActionsSub = buildResults
@@ -145,7 +162,9 @@ class DevWorkflow {
   }
 
   /// Hot reloads all connected clients, then reloads any changed stylesheets.
-  Future<void> reloadClients() async {
+  Future<void> reloadClients() => status.runUpdate(_reloadClients);
+
+  Future<void> _reloadClients() async {
     final deliveredSources = _reloadedSources.snapshot();
     flutter?.reload();
     final cssFuture = css.reload();
@@ -168,7 +187,11 @@ class DevWorkflow {
   ///
   /// If [incremental] is `true`, the Flutter and CSS runners are only
   /// reloaded instead of fully restarted.
-  Future<void> restartClients({bool incremental = false}) async {
+  Future<void> restartClients({bool incremental = false}) {
+    return status.runUpdate(() => _restartClients(incremental: incremental));
+  }
+
+  Future<void> _restartClients({required bool incremental}) async {
     final deliveredSources = _reloadedSources.snapshot();
     final Future<List<String>> cssFuture;
     if (incremental) {
@@ -195,7 +218,9 @@ class DevWorkflow {
   }
 
   /// Fully reloads the page in all connected clients.
-  Future<void> refreshClients() async {
+  Future<void> refreshClients() => status.runUpdate(_refreshClients);
+
+  Future<void> _refreshClients() async {
     final deliveredSources = _reloadedSources.snapshot();
     flutter?.reload();
     final cssFuture = css.reload();
@@ -425,6 +450,13 @@ class DevWorkflow {
     final debugSettings = DebugSettings(
       enableDebugExtension: enableDebugging,
       enableDebugging: enableDebugging,
+      // With server-sent events, DWDS keeps the connection of a browser tab
+      // for 3000 days after the tab is gone, and relies on the next page load
+      // to take it over. That only works for the first tab that is closed.
+      // Every tab that is closed afterwards still counts as a client, so each
+      // hot reload waits for its response until it times out. A web socket is
+      // closed together with its tab.
+      useSseForInjectedClient: false,
       ddsConfiguration: DartDevelopmentServiceConfiguration(
         enable: true,
         serveDevTools: true,
@@ -510,6 +542,7 @@ class DevWorkflow {
       await _clientEventsSub.cancel();
       await _buildResultsSub?.cancel();
       await _buildActionsSub?.cancel();
+      await status.close();
       await clientRunner.shutDown(code);
       await flutter?.stop();
       await server?.stop();

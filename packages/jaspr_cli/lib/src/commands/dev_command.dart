@@ -67,6 +67,14 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
       negatable: false,
       defaultsTo: false,
     );
+    argParser.addFlag(
+      'status',
+      help:
+          'Show the build and update status of the dev server on the page, '
+          'such as a running or failed build or a page that is not up to date. '
+          'Press "s" while serving to show or hide it.',
+      negatable: false,
+    );
     addDartDefineArgs();
     addExperimentArgs();
   }
@@ -82,6 +90,7 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
   late final moduleFormat = argResults!.option('module-format');
   late final managedBuildOptions = argResults!.flag('managed-build-options');
   late final skipServer = argResults!.flag('skip-server');
+  late final showStatus = argResults!.flag('status');
 
   String get compiler => useWasm
       ? 'dart2wasm'
@@ -176,6 +185,7 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
     }
 
     this.workflow = workflow;
+    workflow.status.isVisible = showStatus;
     handleDevWorkflow(workflow);
 
     if (project.flutterMode == FlutterMode.embedded) {
@@ -201,6 +211,8 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
       devWorkflow: workflow,
       flutterPort: flutterPort,
       redirectNotFound: project.requireMode == JasprMode.client,
+      // Always served, so that the indicator can be shown without loading the pages again.
+      statusIndicator: true,
       onMessage: (message) async {
         if (message case {'reload': final Object reload}) {
           final String? route = reload is String ? reload : null;
@@ -311,6 +323,7 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
         return [
           if (canHotReload) '${styleBold.wrap('[r]')}',
           '${styleBold.wrap('[R]')}',
+          '${styleBold.wrap('[s]')}',
           '${styleBold.wrap('[l]')}',
           '${styleBold.wrap('[d]')}',
           '${styleBold.wrap('[q]')}',
@@ -321,6 +334,7 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
       return [
         if (canHotReload) '${styleBold.wrap('[r]$c')} Reload',
         '${styleBold.wrap('[R]$c')} Restart',
+        '${styleBold.wrap('[s]$c')} Status',
         '${styleBold.wrap('[l]$c')} $chromeName',
         '${styleBold.wrap('[d]$c')} DevTools',
         '${styleBold.wrap('[q]$c')} Quit',
@@ -332,6 +346,7 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
         return [
           if (canHotReload) '[r]',
           '[R]',
+          '[s]',
           '[l]',
           '[d]',
           '[q]',
@@ -342,6 +357,7 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
       return [
         if (canHotReload) '[r]$c Reload',
         '[R]$c Restart',
+        '[s]$c Status',
         '[l]$c $chromeName',
         '[d]$c DevTools',
         '[q]$c Quit',
@@ -523,6 +539,13 @@ abstract class DevCommand extends BaseCommand with ProxyHelper {
         } else {
           await _performRestart();
         }
+      case 's':
+        final status = workflow.status;
+        status.isVisible = !status.isVisible;
+        logger.write(
+          status.isVisible ? 'Showing the status on the page.' : 'Hiding the status on the page.',
+          tag: Tag.cli,
+        );
       case 'l':
         await workflow.chrome.launch(port);
       case 'd':
